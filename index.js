@@ -1,5 +1,5 @@
 import { getContext, extension_settings } from "../../../extensions.js";
-import { saveSettingsDebounced, substituteParams } from "../../../../script.js";
+import { saveSettingsDebounced, substituteParams, eventSource, event_types } from "../../../../script.js";
 
 const extensionName = "Simple Logic";
 const extensionKey = "simple_logic";
@@ -91,9 +91,10 @@ const setVariable = (varName, value) => {
 /**
  * Parses and evaluates the Simple Logic script.
  * @param {string} script - The raw script content from inside {{logic:: ... }}.
+ * @param {object} [triggerData] - Optional context when running from a Trigger (eventName, etc.)
  * @returns {string} - The output text (accumulated via SAY commands).
  */
-const evaluateLogic = (script) => {
+const evaluateLogic = (script, triggerData = null) => {
     const lines = script.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
     let outputBuffer = "";
     
@@ -103,7 +104,7 @@ const evaluateLogic = (script) => {
 
     // Tokenizer regex
     // Matches: Strings "...", Keywords, Operators, or Identifiers
-    const tokenRegex = /"([^"]*)"|([=><!]+)|(\w+)|(-?\d+(\.\d+)?)/g;
+    const tokenRegex = /"([^"]*)"|([=><!%]+)|(\w+)|(-?\d+(\.\d+)?)/g;
 
     const parseExpression = (exprString) => {
         // Very basic expression parser: Left OP Right
@@ -111,7 +112,7 @@ const evaluateLogic = (script) => {
         
         // Remove "IF " or "ELSE IF " if present at start (though typically caller handles this)
         // clean up
-        const parts = exprString.match(/"([^"]*)"|([=><!]+)|(\S+)/g); 
+        const parts = exprString.match(/"([^"]*)"|([=><!%]+)|(\S+)/g); 
         
         if (!parts) {
             console.debug(`[SimpleLogic] Failed to parse expr: "${exprString}"`);
@@ -122,7 +123,7 @@ const evaluateLogic = (script) => {
         
         // Handle Missing LHS (e.g. " < 12" -> 0 < 12)
         // This commonly happens if a variable macro resolves to empty string.
-        if (parts.length === 2 && /^[=><!]+$/.test(parts[0])) {
+        if (parts.length === 2 && /^[=><!%]+$/.test(parts[0])) {
             leftVal = 0;
             op = parts[0];
             rightVal = parts[1];
@@ -145,6 +146,17 @@ const evaluateLogic = (script) => {
             if (!isNaN(parseFloat(val))) return parseFloat(val); // Number literal
             if (val.toLowerCase() === "true") return true;
             if (val.toLowerCase() === "false") return false;
+            
+            // Special Context Variables
+            if (val === "MESSAGE_COUNT") {
+                // If triggerData tells us the count, use it. Otherwise compute from context.
+                const ctx = getContext();
+                return ctx.chat ? ctx.chat.length : 0;
+            }
+            if (val === "EVENT_NAME" && triggerData && triggerData.eventName) {
+                return triggerData.eventName;
+            }
+
             if (val.toUpperCase() === "RANDOM") return Math.random(); // 0.0 to 1.0
             
             // Cleanup Syntax: {{getvar::varName}} or {{varName}} -> varName
@@ -173,6 +185,7 @@ const evaluateLogic = (script) => {
             case '==': return v1 == v2; // loose equality matches JS behavior
             case '=': return v1 == v2; // forgiving assignment-as-equality
             case '!=': return v1 != v2;
+            case '%': return (v1 % v2) === 0; // Modulo check (is factor of)
             case 'CONTAINS': 
             case 'HAS':
                 return String(v1).toLowerCase().includes(String(v2).toLowerCase());
@@ -367,13 +380,19 @@ const evaluateLogic = (script) => {
 };
 
 const defaultSettings = {
-    scripts: []
+    scripts: [],
+    triggers: [] 
 };
 
 function loadSettings() {
     if (!extension_settings[extensionKey]) {
         extension_settings[extensionKey] = defaultSettings;
     }
+    // Ensure triggers array exists for old users
+    if (!extension_settings[extensionKey].triggers) {
+        extension_settings[extensionKey].triggers = [];
+    }
+    initTriggerSystem();
 }
 
 function getSavedScript(name) {
@@ -381,6 +400,101 @@ function getSavedScript(name) {
     if (!settings || !settings.scripts) return null;
     return settings.scripts.find(s => s.name === name);
 }
+
+// --- TRIGGER SYSTEM ---
+
+let triggersInitialized = false;
+
+const initTriggerSystem = () => {
+    if (triggersInitialized) return;
+    
+    if (eventSource) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, (data) => checkTriggers('MESSAGE_RECEIVED', data));
+        // Add more events as needed, e.g. APP_READY or CHAT_LOADED via specific hooks if available
+        triggersInitialized = true;
+        console.log("[SimpleLogic] Trigger System Initialized");
+    } else {
+        console.warn("[SimpleLogic] EventSource not found. Triggers disabled.");
+    }
+};
+
+const checkTriggers = (eventName, data) => {
+    const settings = extension_settings[extensionKey];
+    if (!settings || !settings.triggers) return;
+
+    const context = getContext();
+    const chatLen = context.chat ? context.chat.length : 0;
+
+    settings.triggers.forEach(trigger => {
+        // trigger: { eventType, conditionType, conditionValue, scriptName, outputMode }
+        
+        // 1. Event Check
+        if (trigger.eventType !== eventName) return;
+
+        // 2. Condition Check
+        let run = false;
+        if (trigger.conditionType === 'always') {
+            run = true;
+        } else if (trigger.conditionType === 'interval') {
+            const freq = parseInt(trigger.conditionValue);
+            if (!isNaN(freq) && freq > 0) {
+                if (chatLen > 0 && chatLen % freq === 0) run = true;
+            }
+        } else if (trigger.conditionType === 'keyword') {
+            // Check last message text
+            let msg = "";
+            if (typeof data === 'number') { 
+                // data is index
+                 if (context.chat && context.chat[data]) msg = context.chat[data].mes;
+            }
+            else if (data && typeof data === 'string') msg = data; 
+            else if (data && data.mes) msg = data.mes; 
+            else if (context.chat && context.chat.length > 0) msg = context.chat[context.chat.length - 1].mes;
+            
+            if (msg && msg.includes(trigger.conditionValue)) run = true;
+        }
+
+        // 3. Execution
+        if (run) {
+            const script = getSavedScript(trigger.scriptName);
+            if (script) {
+                console.log(`[SimpleLogic] Trigger Fired: ${trigger.scriptName} on ${eventName}`);
+                const output = evaluateLogic(script.content, { eventName: eventName });
+                
+                if (output && output.length > 0) {
+                    handleTriggerOutput(output, trigger.outputMode);
+                }
+            }
+        }
+    });
+};
+
+const handleTriggerOutput = (text, mode) => {
+    if (!mode || mode === 'toast') {
+        toastr.info(text, "Logic Event");
+    } 
+    else if (mode === 'system') {
+        // Inject as a visible system message
+        // Using context.chat.push might not be enough to update UI in all versions
+        const context = getContext();
+        if (context.chat) {
+            const newMsg = {
+                is_user: false,
+                is_system: true,
+                name: "System", // Standard ST system name
+                mes: text,
+                send_date: Date.now(),
+                // extra metadata if needed
+            };
+            context.chat.push(newMsg);
+            
+            // Try to update UI
+            if (typeof context.reloadChat === 'function') context.reloadChat();
+            else if (eventSource) eventSource.emit(event_types.CHAT_CHANGED);
+        }
+    }
+};
+
 
 // --- AI ANALYSIS HELPERS ---
 
@@ -597,6 +711,87 @@ function deleteCurrentScript() {
     loadScriptToEditor();
 }
 
+// --- TRIGGER UI HANDLING ---
+
+function renderTriggerList() {
+    const listContainer = $('#simple-logic-trigger-list');
+    listContainer.empty();
+    
+    // Refresh script dropdown while we are at it
+    const scriptSelect = $('#simple-logic-trigger-script');
+    const currentVal = scriptSelect.val();
+    scriptSelect.empty();
+    scriptSelect.append('<option value="" disabled selected>Select Script</option>');
+    
+    const settings = extension_settings[extensionKey];
+    const scripts = settings.scripts || [];
+    const triggers = settings.triggers || [];
+
+    scripts.forEach(s => {
+        scriptSelect.append(`<option value="${s.name}">${s.name}</option>`);
+    });
+    if (currentVal) scriptSelect.val(currentVal);
+
+    triggers.forEach((trigger, index) => {
+        const item = $(`
+            <div style="display: flex; gap: 10px; align-items: center; background: rgba(0,0,0,0.2); padding: 5px; border-radius: 5px;">
+                <div style="flex: 1;">
+                    <div><b>${trigger.eventType}</b> -> <b>${trigger.scriptName}</b></div>
+                    <small>${getTriggerDescription(trigger)} (${trigger.outputMode})</small>
+                </div>
+                <div class="menu_button menu_button_icon red delete-trigger" data-index="${index}" title="Remove">
+                    <i class="fa-solid fa-trash"></i>
+                </div>
+            </div>
+        `);
+        
+        item.find('.delete-trigger').on('click', function() {
+            const idx = $(this).data('index');
+            settings.triggers.splice(idx, 1);
+            saveSettingsDebounced();
+            renderTriggerList();
+        });
+        
+        listContainer.append(item);
+    });
+}
+
+function getTriggerDescription(t) {
+    if (t.conditionType === 'always') return "Always";
+    if (t.conditionType === 'interval') return `Every ${t.conditionValue} msgs`;
+    if (t.conditionType === 'keyword') return `If contains "${t.conditionValue}"`;
+    return "Unknown";
+}
+
+function addNewTrigger() {
+    const eventName = $('#simple-logic-trigger-event').val();
+    const conditionType = $('#simple-logic-trigger-type').val();
+    const conditionValue = $('#simple-logic-trigger-value').val();
+    const scriptName = $('#simple-logic-trigger-script').val();
+    const outputMode = $('#simple-logic-trigger-output').val();
+
+    if (!scriptName) return toastr.error("Please select a script.");
+    if (conditionType !== 'always' && !conditionValue) return toastr.error("Please enter a value for the condition.");
+
+    const settings = extension_settings[extensionKey];
+    if (!settings.triggers) settings.triggers = [];
+
+    settings.triggers.push({
+        eventType: eventName,
+        conditionType,
+        conditionValue,
+        scriptName,
+        outputMode
+    });
+
+    saveSettingsDebounced();
+    renderTriggerList();
+    toastr.success("Trigger added");
+    
+    // Clear inputs
+    $('#simple-logic-trigger-value').val('');
+}
+
 jQuery(async () => {
     // 1. Load Settings UI
     const settingsHtml = `
@@ -678,6 +873,50 @@ jQuery(async () => {
                 </div>
             </div>
         </div>
+
+        <!-- TRIGGERS DRAWER -->
+        <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b>Event Triggers & Timers</b>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">
+                <div style="margin-bottom: 10px; padding: 5px; border: 1px solid var(--smart-theme-border); border-radius: 5px;">
+                    <b>Add New Trigger</b>
+                    <div style="display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap;">
+                        <select id="simple-logic-trigger-event" class="text_pole" style="flex: 1; min-width: 150px;">
+                            <option value="MESSAGE_RECEIVED">On Message Received</option>
+                            <option value="CHAT_CHANGED">On Chat Loaded/Changed</option>
+                        </select>
+                        
+                        <select id="simple-logic-trigger-type" class="text_pole" style="flex: 1; min-width: 150px;">
+                            <option value="always">Always Run</option>
+                            <option value="interval">Every N Messages (Interval)</option>
+                            <option value="keyword">Contains Keyword</option>
+                        </select>
+
+                        <input id="simple-logic-trigger-value" class="text_pole" type="text" placeholder="Value (e.g. 5 or 'fight')" style="flex: 1; min-width: 100px;" />
+                        
+                        <select id="simple-logic-trigger-script" class="text_pole" style="flex: 1; min-width: 150px;">
+                            <option value="" disabled selected>Select Script</option>
+                        </select>
+
+                        <select id="simple-logic-trigger-output" class="text_pole" style="width: 120px;">
+                            <option value="toast">Toast (Notify)</option>
+                            <option value="system">System Message</option>
+                        </select>
+
+                        <div id="simple-logic-trigger-add" class="menu_button menu_button_icon" title="Add Trigger">
+                            <i class="fa-solid fa-plus"></i> Add
+                        </div>
+                    </div>
+                </div>
+
+                <div id="simple-logic-trigger-list" style="display: flex; flex-direction: column; gap: 5px;">
+                    <!-- Triggers injected here -->
+                </div>
+            </div>
+        </div>
     </div>`;
 
     $('#extensions_settings').append(settingsHtml);
@@ -685,11 +924,13 @@ jQuery(async () => {
     // 2. Init Settings
     loadSettings();
     renderScriptList();
+    renderTriggerList();
 
     // 3. Bind UI Events
     $('#simple-logic-add').on('click', () => { selectedScriptIndex = -1; loadScriptToEditor(); });
     $('#simple-logic-save').on('click', saveCurrentScript);
     $('#simple-logic-delete').on('click', deleteCurrentScript);
+    $('#simple-logic-trigger-add').on('click', addNewTrigger);
 
     // AI Analysis Bindings
     $('#simple-logic-analyze-btn').on('click', ()=> {
