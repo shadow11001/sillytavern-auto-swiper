@@ -1,9 +1,9 @@
 {
-    "name": "Simple Logic Macro",
-    "display_name": "Simple Logic Macro",
-    "version": "1.0.29",
-    "author": "GitHub Copilot",
-    "description": "Adds a {{logic}} macro that supports clean IF/ELSE scripting syntax for World Info and Prompts.",
-    "js": "index.js",
-    "docUrl": ""
+    "name": "auto-swiper",
+    "display_name": "Auto Swiper",
+    "version": "1.0.0",
+    "minimum_client_version": "1.19.1",
+    "author": "shadow11001",
+    "description": "Generate a configurable number of swipes for the latest reply.",
+    "js": "index.js"
 }
