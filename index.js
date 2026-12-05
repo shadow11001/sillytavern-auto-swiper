@@ -149,7 +149,7 @@ async function init() {
 
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'menu_button fa-solid fa-forward';
+    button.className = 'mes_button auto-swiper-launcher fa-solid fa-forward';
     button.title = title;
     button.setAttribute('aria-label', title);
     button.addEventListener('click', async () => {
@@ -161,7 +161,17 @@ async function init() {
             button.disabled = false;
         }
     });
-    document.querySelector('#rm_buttons_container').prepend(button);
+    const chatElement = document.querySelector('#chat');
+    const placeButton = () => {
+        const toolbar = chatElement.querySelector(':scope > .last_mes:not([is_user="true"], [is_system="true"]) .mes_buttons');
+        if (!toolbar) {
+            button.remove();
+        } else if (button.parentElement !== toolbar) {
+            toolbar.prepend(button);
+        }
+    };
+    new MutationObserver(placeButton).observe(chatElement, { childList: true });
+    placeButton();
 }
 
 jQuery(() => {

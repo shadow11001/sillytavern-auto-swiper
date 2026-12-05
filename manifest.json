@@ -1,9 +1,10 @@
 {
     "name": "auto-swiper",
     "display_name": "Auto Swiper",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "minimum_client_version": "1.19.1",
     "author": "shadow11001",
     "description": "Generate a configurable number of swipes for the latest reply.",
-    "js": "index.js"
+    "js": "index.js",
+    "css": "style.css"
 }
